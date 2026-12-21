@@ -1,4 +1,4 @@
-name: Download Houmo XH2 1.5.0 Wheels
+name: Download Houmo XH2 Wheels
 
 on:
   workflow_dispatch:
@@ -8,16 +8,14 @@ permissions:
 
 jobs:
   download:
-    name: Python 3.11.7 - Linux x86_64
     runs-on: ubuntu-24.04
-
     timeout-minutes: 120
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python 3.11.7
+      - name: Setup Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.11.7'
@@ -29,112 +27,31 @@ jobs:
           python -m pip install --upgrade pip
           mkdir -p wheels
 
-          uname -m
-          ldd --version | head -n 1
-          df -h .
-
-      - name: Generate Houmo requirements
-        run: |
-          cat > requirements-houmo.txt <<'EOF'
-          # Houmo XH2 1.5.0
-          # Python 3.11.7 / Linux x86_64
-
-          # Core numerical dependencies
-          numpy>=2.1.1,<=2.2.6
-          pillow>=10.4.0
-          packaging>=24.1
-          protobuf==6.33.5
-          pyyaml>=6.0.2
-
-          # PyTorch
-          torch==2.8.0
-          torchvision==0.23.0
-          torchaudio==2.8.0
-          torch-tb-profiler>=0.4.3
-
-          # Hugging Face
-          accelerate>=1.5.2
-          transformers==4.51.0
-          safetensors>=0.4.5
-
-          # ONNX
-          onnx==1.18.0
-          onnxruntime==1.24.4
-          onnx-graphsurgeon>=0.5.8
-          onnx-ir==0.2.0
-          onnx2pytorch==0.5.1
-          onnxscript==0.6.2
-          onnxsim>=0.4.36
-          onnxslim>=0.1.69,<0.2.0
-
-          # Image processing
-          opencv-python-headless>=4.10.0.84
-          tifffile>=2024.9.20
-          turbojpeg>=0.0.2
-
-          # Development and utility dependencies
-          addict>=2.4.0
-          appdirs==1.4.4
-          black>=24.8.0
-          chardet>=3.0.0
-          colorlog
-          cython>=3.0.11
-          dill
-          einops>=0.8.0
-          ipython>=8.27.0
-          isort>=6.0.1
-          jsonlines>=4.0.0
-          multidict==6.6.3
-          multiprocess>=0.70.16
-          networkx>=3.3
-          ninja>=1.11.1.3
-          pexpect>=4.9.0
-          prettytable>=3.11.0
-          pydot>=3.0.2
-          pynvml>=12.0.0
-          rich>=13.8.1
-          setuptools>=76.1.0
-          termcolor>=2.4.0
-          terminaltables>=3.1.10
-          tiktoken>=0.7.0
-          tqdm>=4.66.5
-          urllib3>=1.25
-          yapf>=0.40.2
-          EOF
-
-          cat requirements-houmo.txt
-
-      - name: Download all dependencies
+      - name: Download dependencies
         run: |
           python -m pip download \
             --only-binary=:all: \
             --dest wheels \
             -r requirements-houmo.txt
 
-      - name: Verify downloaded packages
-        run: |
-          echo "Downloaded wheels:"
-          ls -lh wheels/
-
-          echo "Total size:"
-          du -sh wheels/
-
-          echo "Wheel count:"
-          find wheels -name '*.whl' | wc -l
-
-      - name: Generate SHA256 checksums
+      - name: Generate checksums
         run: |
           cd wheels
           sha256sum *.whl > SHA256SUMS
 
-      - name: Save requirements
+      - name: Copy requirements
         run: |
           cp requirements-houmo.txt wheels/
 
-      - name: Upload wheel artifacts
+      - name: Show downloaded files
+        run: |
+          ls -lh wheels/
+          du -sh wheels/
+
+      - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
-          name: houmo-xh2-1.5.0-py3117-linux-x86_64
+          name: houmo-xh2-py3117-linux-x86_64
           path: wheels/
           retention-days: 7
           compression-level: 0
