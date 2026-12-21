@@ -1,0 +1,66 @@
+name: Download Houmo XH2 Python Wheels
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11.7
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11.7'
+          architecture: x64
+
+      - name: Prepare environment
+        run: |
+          python --version
+          python -m pip install --upgrade pip
+          mkdir -p wheels
+          uname -m
+          df -h .
+
+      - name: Check requirements
+        run: |
+          test -f .github/3rdwhl/requirements-houmo.txt
+          cat .github/3rdwhl/requirements-houmo.txt
+
+      - name: Download all dependencies
+        run: |
+          python -m pip download \
+            --only-binary=:all: \
+            --dest wheels \
+            -r .github/3rdwhl/requirements-houmo.txt
+
+      - name: Generate checksums
+        run: |
+          cd wheels
+          sha256sum *.whl > SHA256SUMS
+
+      - name: Copy requirements
+        run: |
+          cp .github/3rdwhl/requirements-houmo.txt wheels/
+
+      - name: Show download results
+        run: |
+          ls -lh wheels/
+          du -sh wheels/
+          find wheels -name '*.whl' | wc -l
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: houmo-xh2-py3117-linux-x86_64
+          path: wheels/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
