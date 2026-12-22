@@ -1,4 +1,4 @@
-name: Download Houmo XH2 Python Wheels
+name: Download Houmo XH2 Wheels
 
 on:
   workflow_dispatch:
@@ -12,29 +12,21 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python 3.11.7
+      - name: Setup Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.11.7'
           architecture: x64
 
-      - name: Prepare environment
+      - name: Prepare
         run: |
-          python --version
           python -m pip install --upgrade pip
           mkdir -p wheels
-          uname -m
-          df -h .
 
-      - name: Check requirements
-        run: |
-          test -f .github/3rdwhl/requirements-houmo.txt
-          cat .github/3rdwhl/requirements-houmo.txt
-
-      - name: Download all dependencies
+      - name: Download dependencies
         run: |
           python -m pip download \
             --only-binary=:all: \
@@ -46,21 +38,108 @@ jobs:
           cd wheels
           sha256sum *.whl > SHA256SUMS
 
-      - name: Copy requirements
+      - name: Split wheels into 8 groups
         run: |
-          cp .github/3rdwhl/requirements-houmo.txt wheels/
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
 
-      - name: Show download results
-        run: |
-          ls -lh wheels/
-          du -sh wheels/
-          find wheels -name '*.whl' | wc -l
+          source = Path("wheels")
+          groups = [
+              Path(f"parts/part-{i:02d}")
+              for i in range(1, 9)
+          ]
 
-      - name: Upload wheels
+          for group in groups:
+              group.mkdir(parents=True, exist_ok=True)
+
+          files = sorted(
+              source.glob("*.whl"),
+              key=lambda p: p.stat().st_size,
+              reverse=True
+          )
+
+          sizes = [0] * 8
+
+          for file in files:
+              index = sizes.index(min(sizes))
+              shutil.move(str(file), groups[index] / file.name)
+              sizes[index] += (groups[index] / file.name).stat().st_size
+
+          for i, size in enumerate(sizes):
+              print(f"part-{i+1:02d}: {size / 1024**2:.1f} MB")
+
+          # 校验文件放置数量
+          assert sum(
+              len(list(group.glob("*.whl")))
+              for group in groups
+          ) == len(files)
+
+          # 每份保留完整校验清单
+          for group in groups:
+              shutil.copy2(source / "SHA256SUMS", group / "SHA256SUMS")
+          PY
+
+      - name: Upload part 01
         uses: actions/upload-artifact@v4
         with:
-          name: houmo-xh2-py3117-linux-x86_64
-          path: wheels/
-          retention-days: 7
+          name: houmo-part-01
+          path: parts/part-01/
           compression-level: 0
-          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload part 02
+        uses: actions/upload-artifact@v4
+        with:
+          name: houmo-part-02
+          path: parts/part-02/
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload part 03
+        uses: actions/upload-artifact@v4
+        with:
+          name: houmo-part-03
+          path: parts/part-03/
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload part 04
+        uses: actions/upload-artifact@v4
+        with:
+          name: houmo-part-04
+          path: parts/part-04/
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload part 05
+        uses: actions/upload-artifact@v4
+        with:
+          name: houmo-part-05
+          path: parts/part-05/
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload part 06
+        uses: actions/upload-artifact@v4
+        with:
+          name: houmo-part-06
+          path: parts/part-06/
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload part 07
+        uses: actions/upload-artifact@v4
+        with:
+          name: houmo-part-07
+          path: parts/part-07/
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload part 08
+        uses: actions/upload-artifact@v4
+        with:
+          name: houmo-part-08
+          path: parts/part-08/
+          compression-level: 0
+          retention-days: 7
