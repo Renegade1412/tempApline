@@ -25,6 +25,7 @@ jobs:
             PY_VER="3.11.14"
             PREFIX="/python-${PY_VER}"
             PYTHON_BIN="${PREFIX}/bin/python3.11"
+            RUNTIME_LIB="${PREFIX}/runtime-lib"
             TARBALL="python-${PY_VER}-glibc228-aarch64.tar.gz"
 
             echo "=== Install Build Dependencies ==="
@@ -35,6 +36,7 @@ jobs:
               readline-devel sqlite-devel \
               openssl-devel libffi-devel \
               tk-devel ncurses-devel \
+              binutils findutils \
               curl tar
 
             echo "=== Download Python Source ==="
@@ -93,12 +95,9 @@ jobs:
             ln -sf pip3.11 "${PREFIX}/bin/pip"
             ln -sf pip3.11 "${PREFIX}/bin/pip3"
 
-            echo "=== Verify pip Module ==="
+            echo "=== Verify pip ==="
 
             "${PYTHON_BIN}" -m pip --version
-
-            echo "=== Verify pip Executables ==="
-
             "${PREFIX}/bin/pip3.11" --version
             "${PREFIX}/bin/pip3" --version
             "${PREFIX}/bin/pip" --version
@@ -118,7 +117,17 @@ jobs:
 
             echo "OK: pip Shebang is correct"
 
-            echo "=== Verify Python Standard Libraries ==="
+            echo "=== Verify Build Architecture ==="
+
+            test "$(uname -m)" = "aarch64"
+
+            "${PYTHON_BIN}" -c "
+            import platform
+            assert platform.machine() == 'aarch64'
+            print('Architecture:', platform.machine())
+            "
+
+            echo "=== Verify Standard Libraries ==="
 
             "${PYTHON_BIN}" -c "
             import ssl
@@ -137,6 +146,112 @@ jobs:
             print('Expat:', pyexpat.EXPAT_VERSION)
             print('All standard library imports OK')
             "
+
+            echo "=== Collect Verified SQLite Library ==="
+
+            mkdir -p "${RUNTIME_LIB}"
+
+            SQLITE_EXT="$(find "${PREFIX}/lib/python3.11/lib-dynload" \
+              -maxdepth 1 -name '_sqlite3*.so' -print -quit)"
+
+            test -n "${SQLITE_EXT}"
+            test -f "${SQLITE_EXT}"
+
+            echo "SQLite extension: ${SQLITE_EXT}"
+
+            SQLITE_LIB="$(ldd "${SQLITE_EXT}" | awk \
+              '$1 ~ /^libsqlite3\.so/ && $2 == "=>" {print $3; exit}')"
+
+            test -n "${SQLITE_LIB}"
+            test -f "${SQLITE_LIB}"
+
+            SQLITE_REAL="$(readlink -f "${SQLITE_LIB}")"
+
+            test -f "${SQLITE_REAL}"
+
+            echo "SQLite dependency: ${SQLITE_LIB}"
+            echo "SQLite resolved file: ${SQLITE_REAL}"
+
+            echo "=== Verify SQLite Symbol ==="
+
+            if ! nm -D "${SQLITE_REAL}" | grep -Eq \
+              '[[:space:]]sqlite3_deserialize(@@?.*)?$'
+            then
+              echo "ERROR: SQLite library lacks sqlite3_deserialize"
+              exit 1
+            fi
+
+            echo "OK: sqlite3_deserialize symbol exists"
+
+            echo "=== Package SQLite Runtime Library ==="
+
+            SQLITE_SONAME="$(readelf -d "${SQLITE_REAL}" | \
+              sed -n 's/.*(SONAME).*[\[]\(.*\)[]].*/\1/p' | head -n 1)"
+
+            test -n "${SQLITE_SONAME}"
+
+            case "${SQLITE_SONAME}" in
+              libsqlite3.so*)
+                ;;
+              *)
+                echo "ERROR: Unexpected SQLite SONAME"
+                exit 1
+                ;;
+            esac
+
+            cp -L "${SQLITE_REAL}" \
+              "${RUNTIME_LIB}/${SQLITE_SONAME}"
+
+            ln -sfn "${SQLITE_SONAME}" \
+              "${RUNTIME_LIB}/libsqlite3.so"
+
+            echo "=== Verify Packaged SQLite ==="
+
+            ls -lah "${RUNTIME_LIB}"/libsqlite3.so*
+
+            "${PYTHON_BIN}" - "${RUNTIME_LIB}/${SQLITE_SONAME}" <<'PY'
+            import ctypes
+            import sys
+
+            lib = ctypes.CDLL(sys.argv[1])
+            getattr(lib, "sqlite3_deserialize")
+            print("Packaged SQLite symbol OK")
+            PY
+
+            echo "=== Verify SQLite With Packaged Library ==="
+
+            export LD_LIBRARY_PATH="${RUNTIME_LIB}:${PREFIX}/lib:${LD_LIBRARY_PATH:-}"
+
+            "${PYTHON_BIN}" - <<'PY'
+            import sqlite3
+            import ctypes
+            import os
+
+            print("SQLite version:", sqlite3.sqlite_version)
+
+            conn = sqlite3.connect(":memory:")
+            assert conn.execute("SELECT 1").fetchone() == (1,)
+            conn.close()
+
+            print("SQLite query OK")
+
+            with open("/proc/self/maps") as f:
+                paths = sorted({
+                    line.split()[-1]
+                    for line in f
+                    if "libsqlite3.so" in line
+                })
+
+            for path in paths:
+                print("Loaded SQLite:", path)
+
+            assert any(
+                path.startswith("/python-3.11.14/runtime-lib/")
+                for path in paths
+            ), "SQLite was not loaded from runtime-lib"
+
+            print("Packaged SQLite loading OK")
+            PY
 
             echo "=== Check Python Shared Libraries ==="
 
@@ -166,6 +281,22 @@ jobs:
             "${PYTHON_BIN}" -m pip --version
             "${PREFIX}/bin/pip3.11" --version
 
+            "${PYTHON_BIN}" -c "
+            import ssl
+            import sqlite3
+            import ctypes
+            import bz2
+            import lzma
+            import zlib
+            import pyexpat
+            import multiprocessing
+            import asyncio
+
+            print('SQLite:', sqlite3.sqlite_version)
+            print('Expat:', pyexpat.EXPAT_VERSION)
+            print('All imports OK')
+            "
+
             echo "=== Package Runtime ==="
 
             tar -czf \
@@ -179,6 +310,9 @@ jobs:
 
             tar -tzf "/work/${TARBALL}" \
               | grep -F "python-${PY_VER}/bin/pip3.11"
+
+            tar -tzf "/work/${TARBALL}" \
+              | grep -F "python-${PY_VER}/runtime-lib/libsqlite3.so"
 
             ls -lh "/work/${TARBALL}"
 
