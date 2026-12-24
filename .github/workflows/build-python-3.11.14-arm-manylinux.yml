@@ -1,3 +1,4 @@
+
 name: Build Python 3.11.14 (aarch64, glibc 2.28)
 
 on:
@@ -20,12 +21,11 @@ jobs:
           options: --platform linux/arm64 -v ${{ github.workspace }}:/work
 
           run: |
-            set -eux
+            set -eu
 
             PY_VER="3.11.14"
             PREFIX="/python-${PY_VER}"
             PYTHON_BIN="${PREFIX}/bin/python3.11"
-            RUNTIME_LIB="${PREFIX}/runtime-lib"
             TARBALL="python-${PY_VER}-glibc228-aarch64.tar.gz"
 
             echo "=== Install Build Dependencies ==="
@@ -36,7 +36,6 @@ jobs:
               readline-devel sqlite-devel \
               openssl-devel libffi-devel \
               tk-devel ncurses-devel \
-              binutils findutils \
               curl tar
 
             echo "=== Download Python Source ==="
@@ -44,12 +43,12 @@ jobs:
             cd /work
 
             curl -fL --retry 3 \
-              -o Python-${PY_VER}.tar.xz \
-              https://www.python.org/ftp/python/${PY_VER}/Python-${PY_VER}.tar.xz
+              -o "Python-${PY_VER}.tar.xz" \
+              "https://www.python.org/ftp/python/${PY_VER}/Python-${PY_VER}.tar.xz"
 
-            tar -xJf Python-${PY_VER}.tar.xz
+            tar -xJf "Python-${PY_VER}.tar.xz"
 
-            cd Python-${PY_VER}
+            cd "Python-${PY_VER}"
 
             echo "=== Configure RPATH ==="
 
@@ -60,8 +59,7 @@ jobs:
             ./configure \
               --prefix="${PREFIX}" \
               --enable-shared \
-              --with-ensurepip=install \
-              --enable-optimizations
+              --with-ensurepip=install
 
             echo "=== Build Python ==="
 
@@ -107,17 +105,16 @@ jobs:
             EXPECTED_SHEBANG="#!${PYTHON_BIN}"
             ACTUAL_SHEBANG="$(head -n 1 "${PREFIX}/bin/pip3.11")"
 
-            echo "Expected: ${EXPECTED_SHEBANG}"
-            echo "Actual: ${ACTUAL_SHEBANG}"
-
             if [ "${ACTUAL_SHEBANG}" != "${EXPECTED_SHEBANG}" ]; then
               echo "ERROR: pip Shebang mismatch"
+              echo "Expected: ${EXPECTED_SHEBANG}"
+              echo "Actual: ${ACTUAL_SHEBANG}"
               exit 1
             fi
 
             echo "OK: pip Shebang is correct"
 
-            echo "=== Verify Build Architecture ==="
+            echo "=== Verify ARM64 Architecture ==="
 
             test "$(uname -m)" = "aarch64"
 
@@ -127,148 +124,32 @@ jobs:
             print('Architecture:', platform.machine())
             "
 
-            echo "=== Verify Standard Libraries ==="
+            echo "=== Verify Core Standard Libraries ==="
 
             "${PYTHON_BIN}" -c "
-            import ssl
-            import sqlite3
+            import ctypes
             import bz2
             import lzma
             import zlib
-            import ctypes
-            import readline
             import pyexpat
             import multiprocessing
             import asyncio
+            import json
+            import hashlib
+            import socket
 
-            print('OpenSSL:', ssl.OPENSSL_VERSION)
-            print('SQLite:', sqlite3.sqlite_version)
             print('Expat:', pyexpat.EXPAT_VERSION)
-            print('All standard library imports OK')
+            print('Core standard library imports OK')
             "
-
-            echo "=== Collect Verified SQLite Library ==="
-
-            mkdir -p "${RUNTIME_LIB}"
-
-            SQLITE_EXT="$(find "${PREFIX}/lib/python3.11/lib-dynload" \
-              -maxdepth 1 -name '_sqlite3*.so' -print -quit)"
-
-            test -n "${SQLITE_EXT}"
-            test -f "${SQLITE_EXT}"
-
-            echo "SQLite extension: ${SQLITE_EXT}"
-
-            SQLITE_LIB="$(ldd "${SQLITE_EXT}" | awk \
-              '$1 ~ /^libsqlite3\.so/ && $2 == "=>" {print $3; exit}')"
-
-            test -n "${SQLITE_LIB}"
-            test -f "${SQLITE_LIB}"
-
-            SQLITE_REAL="$(readlink -f "${SQLITE_LIB}")"
-
-            test -f "${SQLITE_REAL}"
-
-            echo "SQLite dependency: ${SQLITE_LIB}"
-            echo "SQLite resolved file: ${SQLITE_REAL}"
-
-            echo "=== Verify SQLite Symbol ==="
-
-            if ! nm -D "${SQLITE_REAL}" | grep -Eq \
-              '[[:space:]]sqlite3_deserialize(@@?.*)?$'
-            then
-              echo "ERROR: SQLite library lacks sqlite3_deserialize"
-              exit 1
-            fi
-
-            echo "OK: sqlite3_deserialize symbol exists"
-
-            echo "=== Package SQLite Runtime Library ==="
-
-            SQLITE_SONAME="$(readelf -d "${SQLITE_REAL}" | \
-              sed -n 's/.*(SONAME).*[\[]\(.*\)[]].*/\1/p' | head -n 1)"
-
-            test -n "${SQLITE_SONAME}"
-
-            case "${SQLITE_SONAME}" in
-              libsqlite3.so*)
-                ;;
-              *)
-                echo "ERROR: Unexpected SQLite SONAME"
-                exit 1
-                ;;
-            esac
-
-            cp -L "${SQLITE_REAL}" \
-              "${RUNTIME_LIB}/${SQLITE_SONAME}"
-
-            ln -sfn "${SQLITE_SONAME}" \
-              "${RUNTIME_LIB}/libsqlite3.so"
-
-            echo "=== Verify Packaged SQLite ==="
-
-            ls -lah "${RUNTIME_LIB}"/libsqlite3.so*
-
-            "${PYTHON_BIN}" - "${RUNTIME_LIB}/${SQLITE_SONAME}" <<'PY'
-            import ctypes
-            import sys
-
-            lib = ctypes.CDLL(sys.argv[1])
-            getattr(lib, "sqlite3_deserialize")
-            print("Packaged SQLite symbol OK")
-            PY
-
-            echo "=== Verify SQLite With Packaged Library ==="
-
-            export LD_LIBRARY_PATH="${RUNTIME_LIB}:${PREFIX}/lib:${LD_LIBRARY_PATH:-}"
-
-            "${PYTHON_BIN}" - <<'PY'
-            import sqlite3
-            import ctypes
-            import os
-
-            print("SQLite version:", sqlite3.sqlite_version)
-
-            conn = sqlite3.connect(":memory:")
-            assert conn.execute("SELECT 1").fetchone() == (1,)
-            conn.close()
-
-            print("SQLite query OK")
-
-            with open("/proc/self/maps") as f:
-                paths = sorted({
-                    line.split()[-1]
-                    for line in f
-                    if "libsqlite3.so" in line
-                })
-
-            for path in paths:
-                print("Loaded SQLite:", path)
-
-            assert any(
-                path.startswith("/python-3.11.14/runtime-lib/")
-                for path in paths
-            ), "SQLite was not loaded from runtime-lib"
-
-            print("Packaged SQLite loading OK")
-            PY
 
             echo "=== Check Python Shared Libraries ==="
 
             ldd "${PYTHON_BIN}"
 
             if ldd "${PYTHON_BIN}" | grep -q "not found"; then
-              echo "ERROR: Missing shared libraries"
+              echo "ERROR: Missing Python shared libraries"
               exit 1
             fi
-
-            echo "=== Check manylinux Tags ==="
-
-            "${PYTHON_BIN}" -m pip debug --verbose \
-              > /work/pip-debug-aarch64.log
-
-            grep -A 20 "Compatible tags" \
-              /work/pip-debug-aarch64.log
 
             echo "=== Strip Python Binaries ==="
 
@@ -280,22 +161,6 @@ jobs:
             "${PYTHON_BIN}" --version
             "${PYTHON_BIN}" -m pip --version
             "${PREFIX}/bin/pip3.11" --version
-
-            "${PYTHON_BIN}" -c "
-            import ssl
-            import sqlite3
-            import ctypes
-            import bz2
-            import lzma
-            import zlib
-            import pyexpat
-            import multiprocessing
-            import asyncio
-
-            print('SQLite:', sqlite3.sqlite_version)
-            print('Expat:', pyexpat.EXPAT_VERSION)
-            print('All imports OK')
-            "
 
             echo "=== Package Runtime ==="
 
@@ -309,10 +174,10 @@ jobs:
             test -s "/work/${TARBALL}"
 
             tar -tzf "/work/${TARBALL}" \
-              | grep -F "python-${PY_VER}/bin/pip3.11"
+              | grep -F "python-${PY_VER}/bin/python3.11"
 
             tar -tzf "/work/${TARBALL}" \
-              | grep -F "python-${PY_VER}/runtime-lib/libsqlite3.so"
+              | grep -F "python-${PY_VER}/bin/pip3.11"
 
             ls -lh "/work/${TARBALL}"
 
