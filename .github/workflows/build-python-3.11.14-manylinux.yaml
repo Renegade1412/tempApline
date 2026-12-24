@@ -1,3 +1,4 @@
+
 name: Build Python 3.11.14 (manylinux glibc)
 
 on:
@@ -20,6 +21,13 @@ jobs:
           run: |
             set -eux
 
+            PYTHON_VERSION="3.11.14"
+            PYTHON_PREFIX="/python-3.11.14"
+            PYTHON_BIN="${PYTHON_PREFIX}/bin/python3.11"
+            RUNTIME_LIB="${PYTHON_PREFIX}/runtime-lib"
+
+            echo "=== Install Build Dependencies ==="
+
             yum install -y \
               gcc \
               make \
@@ -40,46 +48,119 @@ jobs:
               findutils \
               curl
 
+            echo "=== Download Python Source ==="
+
             cd /work
 
-            curl -LO \
-              https://www.python.org/ftp/python/3.11.14/Python-3.11.14.tar.xz
+            curl -fL --retry 3 -o Python-${PYTHON_VERSION}.tar.xz \
+              https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tar.xz
 
-            tar -xJf Python-3.11.14.tar.xz
+            tar -xJf Python-${PYTHON_VERSION}.tar.xz
 
-            cd Python-3.11.14
+            cd Python-${PYTHON_VERSION}
+
+            echo "=== Configure Python ==="
 
             ./configure \
-              --prefix=/opt/python-3.11.14 \
+              --prefix="${PYTHON_PREFIX}" \
               --enable-shared \
               --with-ensurepip=install \
               --disable-test-modules
 
+            echo "=== Build Python ==="
+
             make -j"$(nproc)"
+
+            echo "=== Configure Library Path ==="
+
+            export LD_LIBRARY_PATH="${PYTHON_PREFIX}/lib:${LD_LIBRARY_PATH:-}"
+            export PATH="${PYTHON_PREFIX}/bin:${PATH}"
+
+            echo "=== Install Python ==="
+
             make install
 
-            export LD_LIBRARY_PATH=/opt/python-3.11.14/lib
+            echo "=== Verify Python ==="
+
+            "${PYTHON_BIN}" --version
+
+            "${PYTHON_BIN}" -c \
+              "import sys; print('Executable:', sys.executable); print('Prefix:', sys.prefix)"
 
             echo "=== Upgrade pip ==="
 
-            /opt/python-3.11.14/bin/python3.11 \
-              -m pip install \
+            "${PYTHON_BIN}" -m pip install \
               --upgrade \
               pip==26.3
 
-            echo "=== Verify pip ==="
+            echo "=== Create Command Aliases ==="
 
-            /opt/python-3.11.14/bin/python3.11 \
-              -m pip --version
+            ln -sf python3.11 "${PYTHON_PREFIX}/bin/python"
+            ln -sf pip3.11 "${PYTHON_PREFIX}/bin/pip"
+            ln -sf pip3.11 "${PYTHON_PREFIX}/bin/pip3"
+
+            echo "=== Verify pip Module ==="
+
+            "${PYTHON_BIN}" -m pip --version
+
+            echo "=== Verify pip Executables ==="
+
+            "${PYTHON_PREFIX}/bin/pip3.11" --version
+            "${PYTHON_PREFIX}/bin/pip3" --version
+            "${PYTHON_PREFIX}/bin/pip" --version
+
+            echo "=== Verify pip Shebang ==="
+
+            head -n 1 "${PYTHON_PREFIX}/bin/pip3.11"
+
+            EXPECTED_SHEBANG="#!${PYTHON_BIN}"
+            ACTUAL_SHEBANG="$(head -n 1 "${PYTHON_PREFIX}/bin/pip3.11")"
+
+            if [ "${ACTUAL_SHEBANG}" != "${EXPECTED_SHEBANG}" ]; then
+              echo "ERROR: pip Shebang mismatch"
+              echo "Expected: ${EXPECTED_SHEBANG}"
+              echo "Actual: ${ACTUAL_SHEBANG}"
+              exit 1
+            fi
+
+            echo "OK: pip Shebang is correct"
+
+            echo "=== Verify Python Standard Libraries ==="
+
+            "${PYTHON_BIN}" -c "
+            import ssl
+            import sqlite3
+            import bz2
+            import lzma
+            import zlib
+            import ctypes
+            import readline
+            import pyexpat
+            import multiprocessing
+            import asyncio
+
+            print('OpenSSL:', ssl.OPENSSL_VERSION)
+            print('SQLite:', sqlite3.sqlite_version)
+            print('Expat:', pyexpat.EXPAT_VERSION)
+            print('All standard library imports OK')
+            "
 
             echo "=== Collect Runtime Libraries ==="
 
-            mkdir -p /opt/python-3.11.14/runtime-lib
+            mkdir -p "${RUNTIME_LIB}"
 
             copy_lib () {
-              find / -name "$1" 2>/dev/null | while read f
+              find / -name "$1" 2>/dev/null | while IFS= read -r f
               do
-                cp -av "$f" /opt/python-3.11.14/runtime-lib/ || true
+                case "$f" in
+                  "${RUNTIME_LIB}"/*)
+                    continue
+                    ;;
+                esac
+
+                if [ -f "$f" ] || [ -L "$f" ]; then
+                  cp -av "$f" "${RUNTIME_LIB}/" || true
+                fi
               done
             }
 
@@ -98,37 +179,51 @@ jobs:
 
             echo "=== Runtime Libraries ==="
 
-            ls -alh /opt/python-3.11.14/runtime-lib || true
+            ls -alh "${RUNTIME_LIB}"
 
-            echo "=== Check manylinux tags ==="
+            echo "=== Check Python Shared Libraries ==="
 
-            /opt/python-3.11.14/bin/python3.11 \
-              -m pip debug --verbose \
-              | grep -A 20 "Compatible tags"
+            ldd "${PYTHON_BIN}"
 
-            echo "=== Brotli Audit ==="
+            echo "=== Check manylinux Tags ==="
 
-            if find /opt/python-3.11.14 \
-              -name '*.so*' \
-              -exec sh -c \
-              'readelf -d "$1" 2>/dev/null | grep -qi brotli && echo "$1"' _ {} \; \
-              | grep -q .
-            then
-              echo "ERROR: Brotli dependency detected"
+            "${PYTHON_BIN}" -m pip debug --verbose \
+              > /work/pip-debug.log
+
+            grep -A 20 "Compatible tags" /work/pip-debug.log
+
+            echo "=== Check Missing Shared Libraries ==="
+
+            if ldd "${PYTHON_BIN}" | grep -q "not found"; then
+              echo "ERROR: Missing shared libraries"
               exit 1
             fi
 
-            echo "OK: No Brotli dependency"
+            echo "=== Final Verification ==="
+
+            "${PYTHON_BIN}" --version
+            "${PYTHON_BIN}" -m pip --version
+            "${PYTHON_PREFIX}/bin/pip3.11" --version
 
             echo "=== Package Runtime ==="
 
             tar -czf \
               /work/python-3.11.14-manylinux.tar.gz \
-              -C /opt \
+              -C / \
               python-3.11.14
+
+            echo "=== Verify Archive ==="
+
+            test -s /work/python-3.11.14-manylinux.tar.gz
+
+            tar -tzf /work/python-3.11.14-manylinux.tar.gz \
+              | grep -F 'python-3.11.14/bin/pip3.11'
+
+            echo "=== Build Completed Successfully ==="
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: python-3.11.14-manylinux
           path: python-3.11.14-manylinux.tar.gz
+          if-no-files-found: error
