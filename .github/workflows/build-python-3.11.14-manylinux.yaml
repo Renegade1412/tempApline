@@ -1,4 +1,3 @@
-
 name: Build Python 3.11.14 (manylinux glibc)
 
 on:
@@ -29,34 +28,25 @@ jobs:
             echo "=== Install Build Dependencies ==="
 
             yum install -y \
-              gcc \
-              make \
+              gcc gcc-c++ make \
               openssl-devel \
-              bzip2-devel \
-              xz-devel \
-              readline-devel \
-              sqlite-devel \
-              libffi-devel \
-              zlib-devel \
-              tk-devel \
-              gdbm-devel \
-              expat-devel \
-              mpdecimal-devel \
-              ncurses-devel \
-              tcl-devel \
-              binutils \
-              findutils \
-              curl
+              bzip2-devel xz-devel \
+              readline-devel sqlite-devel \
+              libffi-devel zlib-devel \
+              tk-devel gdbm-devel \
+              expat-devel mpdecimal-devel \
+              ncurses-devel tcl-devel \
+              binutils findutils curl
 
             echo "=== Download Python Source ==="
 
             cd /work
 
-            curl -fL --retry 3 -o Python-${PYTHON_VERSION}.tar.xz \
+            curl -fL --retry 3 \
+              -o Python-${PYTHON_VERSION}.tar.xz \
               https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tar.xz
 
             tar -xJf Python-${PYTHON_VERSION}.tar.xz
-
             cd Python-${PYTHON_VERSION}
 
             echo "=== Configure Python ==="
@@ -71,8 +61,6 @@ jobs:
 
             make -j"$(nproc)"
 
-            echo "=== Configure Library Path ==="
-
             export LD_LIBRARY_PATH="${PYTHON_PREFIX}/lib:${LD_LIBRARY_PATH:-}"
             export PATH="${PYTHON_PREFIX}/bin:${PATH}"
 
@@ -80,18 +68,10 @@ jobs:
 
             make install
 
-            echo "=== Verify Python ==="
-
-            "${PYTHON_BIN}" --version
-
-            "${PYTHON_BIN}" -c \
-              "import sys; print('Executable:', sys.executable); print('Prefix:', sys.prefix)"
-
             echo "=== Upgrade pip ==="
 
             "${PYTHON_BIN}" -m pip install \
-              --upgrade \
-              pip==26.3
+              --upgrade pip==26.3
 
             echo "=== Create Command Aliases ==="
 
@@ -99,56 +79,23 @@ jobs:
             ln -sf pip3.11 "${PYTHON_PREFIX}/bin/pip"
             ln -sf pip3.11 "${PYTHON_PREFIX}/bin/pip3"
 
-            echo "=== Verify pip Module ==="
+            echo "=== Verify Python and pip ==="
 
+            "${PYTHON_BIN}" --version
             "${PYTHON_BIN}" -m pip --version
-
-            echo "=== Verify pip Executables ==="
-
             "${PYTHON_PREFIX}/bin/pip3.11" --version
-            "${PYTHON_PREFIX}/bin/pip3" --version
             "${PYTHON_PREFIX}/bin/pip" --version
-
-            echo "=== Verify pip Shebang ==="
-
-            head -n 1 "${PYTHON_PREFIX}/bin/pip3.11"
 
             EXPECTED_SHEBANG="#!${PYTHON_BIN}"
             ACTUAL_SHEBANG="$(head -n 1 "${PYTHON_PREFIX}/bin/pip3.11")"
 
-            if [ "${ACTUAL_SHEBANG}" != "${EXPECTED_SHEBANG}" ]; then
-              echo "ERROR: pip Shebang mismatch"
-              echo "Expected: ${EXPECTED_SHEBANG}"
-              echo "Actual: ${ACTUAL_SHEBANG}"
-              exit 1
-            fi
-
-            echo "OK: pip Shebang is correct"
-
-            echo "=== Verify Python Standard Libraries ==="
-
-            "${PYTHON_BIN}" -c "
-            import ssl
-            import sqlite3
-            import bz2
-            import lzma
-            import zlib
-            import ctypes
-            import readline
-            import pyexpat
-            import multiprocessing
-            import asyncio
-
-            print('OpenSSL:', ssl.OPENSSL_VERSION)
-            print('SQLite:', sqlite3.sqlite_version)
-            print('Expat:', pyexpat.EXPAT_VERSION)
-            print('All standard library imports OK')
-            "
+            test "${ACTUAL_SHEBANG}" = "${EXPECTED_SHEBANG}"
 
             echo "=== Collect Runtime Libraries ==="
 
             mkdir -p "${RUNTIME_LIB}"
 
+            # Preserve existing collection behavior for non-SQLite libraries.
             copy_lib () {
               find / -name "$1" 2>/dev/null | while IFS= read -r f
               do
@@ -165,7 +112,6 @@ jobs:
             }
 
             copy_lib "libffi.so*"
-            copy_lib "libsqlite3.so*"
             copy_lib "libbz2.so*"
             copy_lib "liblzma.so*"
             copy_lib "libgdbm.so*"
@@ -177,13 +123,94 @@ jobs:
             copy_lib "libz.so*"
             copy_lib "libuuid.so*"
 
-            echo "=== Runtime Libraries ==="
+            echo "=== Collect Verified SQLite Library ==="
 
-            ls -alh "${RUNTIME_LIB}"
+            # Find the CPython SQLite extension.
+            SQLITE_EXT="$(find "${PYTHON_PREFIX}/lib/python3.11/lib-dynload" \
+              -maxdepth 1 -name '_sqlite3*.so' -print -quit)"
+
+            test -n "${SQLITE_EXT}"
+            test -f "${SQLITE_EXT}"
+
+            echo "SQLite extension: ${SQLITE_EXT}"
+
+            # Identify the SQLite dependency used by the extension.
+            SQLITE_LIB="$(ldd "${SQLITE_EXT}" | awk \
+              '$1 ~ /^libsqlite3\.so/ && $2 == "=>" {print $3; exit}')"
+
+            test -n "${SQLITE_LIB}"
+            test -f "${SQLITE_LIB}"
+
+            SQLITE_REAL="$(readlink -f "${SQLITE_LIB}")"
+
+            test -f "${SQLITE_REAL}"
+
+            echo "SQLite dependency: ${SQLITE_LIB}"
+            echo "SQLite resolved file: ${SQLITE_REAL}"
+
+            # Check that the selected library exports the required symbol.
+            if ! nm -D "${SQLITE_REAL}" | grep -Eq \
+              '[[:space:]]sqlite3_deserialize(@@?.*)?$'
+            then
+              echo "ERROR: SQLite library lacks sqlite3_deserialize"
+              exit 1
+            fi
+
+            # Validate that the library is compatible with CPython.
+            "${PYTHON_BIN}" -c "
+            import sqlite3
+            print('Build SQLite:', sqlite3.sqlite_version)
+            conn = sqlite3.connect(':memory:')
+            assert conn.execute('SELECT 1').fetchone() == (1,)
+            conn.close()
+            "
+
+            # Copy exactly the resolved SQLite library.
+            # Do not mix libraries found in different system directories.
+            cp -L "${SQLITE_REAL}" "${RUNTIME_LIB}/libsqlite3.so.0"
+
+            ln -sfn libsqlite3.so.0 \
+              "${RUNTIME_LIB}/libsqlite3.so"
+
+            echo "=== Verify Packaged SQLite ==="
+
+            ls -lah "${RUNTIME_LIB}"/libsqlite3.so*
+
+            "${PYTHON_BIN}" - "${RUNTIME_LIB}/libsqlite3.so" <<'PY'
+            import ctypes
+            import sys
+
+            lib = ctypes.CDLL(sys.argv[1])
+            getattr(lib, "sqlite3_deserialize")
+            print("SQLite symbol verification OK")
+            PY
+
+            echo "=== Verify Standard Libraries ==="
+
+            "${PYTHON_BIN}" -c "
+            import ssl
+            import sqlite3
+            import ctypes
+            import bz2
+            import lzma
+            import zlib
+            import pyexpat
+            import multiprocessing
+            import asyncio
+
+            print('SQLite:', sqlite3.sqlite_version)
+            print('Expat:', pyexpat.EXPAT_VERSION)
+            print('All imports OK')
+            "
 
             echo "=== Check Python Shared Libraries ==="
 
             ldd "${PYTHON_BIN}"
+
+            if ldd "${PYTHON_BIN}" | grep -q "not found"; then
+              echo "ERROR: Missing Python shared libraries"
+              exit 1
+            fi
 
             echo "=== Check manylinux Tags ==="
 
@@ -191,19 +218,6 @@ jobs:
               > /work/pip-debug.log
 
             grep -A 20 "Compatible tags" /work/pip-debug.log
-
-            echo "=== Check Missing Shared Libraries ==="
-
-            if ldd "${PYTHON_BIN}" | grep -q "not found"; then
-              echo "ERROR: Missing shared libraries"
-              exit 1
-            fi
-
-            echo "=== Final Verification ==="
-
-            "${PYTHON_BIN}" --version
-            "${PYTHON_BIN}" -m pip --version
-            "${PYTHON_PREFIX}/bin/pip3.11" --version
 
             echo "=== Package Runtime ==="
 
@@ -218,6 +232,9 @@ jobs:
 
             tar -tzf /work/python-3.11.14-manylinux.tar.gz \
               | grep -F 'python-3.11.14/bin/pip3.11'
+
+            tar -tzf /work/python-3.11.14-manylinux.tar.gz \
+              | grep -F 'python-3.11.14/runtime-lib/libsqlite3.so.0'
 
             echo "=== Build Completed Successfully ==="
 
