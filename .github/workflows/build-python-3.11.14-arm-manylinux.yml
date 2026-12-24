@@ -18,11 +18,16 @@ jobs:
         with:
           image: quay.io/pypa/manylinux_2_28_aarch64:latest
           options: --platform linux/arm64 -v ${{ github.workspace }}:/work
+
           run: |
-            set -euxo pipefail
-            PY_VER=3.11.14
-            PREFIX=/opt/python-${PY_VER}
-            TARBALL=python-${PY_VER}-glibc228-aarch64.tar.gz
+            set -eux
+
+            PY_VER="3.11.14"
+            PREFIX="/python-${PY_VER}"
+            PYTHON_BIN="${PREFIX}/bin/python3.11"
+            TARBALL="python-${PY_VER}-glibc228-aarch64.tar.gz"
+
+            echo "=== Install Build Dependencies ==="
 
             yum -y install \
               gcc gcc-c++ make \
@@ -32,31 +37,156 @@ jobs:
               tk-devel ncurses-devel \
               curl tar
 
+            echo "=== Download Python Source ==="
+
             cd /work
-            curl -fsSLO https://www.python.org/ftp/python/${PY_VER}/Python-${PY_VER}.tar.xz
+
+            curl -fL --retry 3 \
+              -o Python-${PY_VER}.tar.xz \
+              https://www.python.org/ftp/python/${PY_VER}/Python-${PY_VER}.tar.xz
+
             tar -xJf Python-${PY_VER}.tar.xz
+
             cd Python-${PY_VER}
 
-            # 保留 Arm 端的可搬运性配置
+            echo "=== Configure RPATH ==="
+
             export LDFLAGS="-Wl,-rpath,'\$ORIGIN/../lib'"
 
+            echo "=== Configure Python ==="
+
             ./configure \
-              --prefix=${PREFIX} \
+              --prefix="${PREFIX}" \
               --enable-shared \
               --with-ensurepip=install \
               --enable-optimizations
 
-            make -j$(nproc)
+            echo "=== Build Python ==="
+
+            make -j"$(nproc)"
+
+            echo "=== Configure Runtime Environment ==="
+
+            export LD_LIBRARY_PATH="${PREFIX}/lib:${LD_LIBRARY_PATH:-}"
+            export PATH="${PREFIX}/bin:${PATH}"
+
+            echo "=== Install Python ==="
+
             make install
 
-            strip ${PREFIX}/bin/python3 || true
-            strip ${PREFIX}/lib/libpython3.11.so.1.0 || true
+            echo "=== Verify Python ==="
 
-            tar -czf /work/${TARBALL} -C /opt "python-${PY_VER}"
-            ls -lh /work/${TARBALL}
+            "${PYTHON_BIN}" --version
+
+            "${PYTHON_BIN}" -c \
+              "import sys; print('Executable:', sys.executable); print('Prefix:', sys.prefix)"
+
+            echo "=== Upgrade pip ==="
+
+            "${PYTHON_BIN}" -m pip install \
+              --upgrade \
+              pip==26.3
+
+            echo "=== Create Command Aliases ==="
+
+            ln -sf python3.11 "${PREFIX}/bin/python"
+            ln -sf pip3.11 "${PREFIX}/bin/pip"
+            ln -sf pip3.11 "${PREFIX}/bin/pip3"
+
+            echo "=== Verify pip Module ==="
+
+            "${PYTHON_BIN}" -m pip --version
+
+            echo "=== Verify pip Executables ==="
+
+            "${PREFIX}/bin/pip3.11" --version
+            "${PREFIX}/bin/pip3" --version
+            "${PREFIX}/bin/pip" --version
+
+            echo "=== Verify pip Shebang ==="
+
+            EXPECTED_SHEBANG="#!${PYTHON_BIN}"
+            ACTUAL_SHEBANG="$(head -n 1 "${PREFIX}/bin/pip3.11")"
+
+            echo "Expected: ${EXPECTED_SHEBANG}"
+            echo "Actual: ${ACTUAL_SHEBANG}"
+
+            if [ "${ACTUAL_SHEBANG}" != "${EXPECTED_SHEBANG}" ]; then
+              echo "ERROR: pip Shebang mismatch"
+              exit 1
+            fi
+
+            echo "OK: pip Shebang is correct"
+
+            echo "=== Verify Python Standard Libraries ==="
+
+            "${PYTHON_BIN}" -c "
+            import ssl
+            import sqlite3
+            import bz2
+            import lzma
+            import zlib
+            import ctypes
+            import readline
+            import pyexpat
+            import multiprocessing
+            import asyncio
+
+            print('OpenSSL:', ssl.OPENSSL_VERSION)
+            print('SQLite:', sqlite3.sqlite_version)
+            print('Expat:', pyexpat.EXPAT_VERSION)
+            print('All standard library imports OK')
+            "
+
+            echo "=== Check Python Shared Libraries ==="
+
+            ldd "${PYTHON_BIN}"
+
+            if ldd "${PYTHON_BIN}" | grep -q "not found"; then
+              echo "ERROR: Missing shared libraries"
+              exit 1
+            fi
+
+            echo "=== Check manylinux Tags ==="
+
+            "${PYTHON_BIN}" -m pip debug --verbose \
+              > /work/pip-debug-aarch64.log
+
+            grep -A 20 "Compatible tags" \
+              /work/pip-debug-aarch64.log
+
+            echo "=== Strip Python Binaries ==="
+
+            strip "${PREFIX}/bin/python3.11" || true
+            strip "${PREFIX}/lib/libpython3.11.so.1.0" || true
+
+            echo "=== Final Verification ==="
+
+            "${PYTHON_BIN}" --version
+            "${PYTHON_BIN}" -m pip --version
+            "${PREFIX}/bin/pip3.11" --version
+
+            echo "=== Package Runtime ==="
+
+            tar -czf \
+              "/work/${TARBALL}" \
+              -C / \
+              "python-${PY_VER}"
+
+            echo "=== Verify Archive ==="
+
+            test -s "/work/${TARBALL}"
+
+            tar -tzf "/work/${TARBALL}" \
+              | grep -F "python-${PY_VER}/bin/pip3.11"
+
+            ls -lh "/work/${TARBALL}"
+
+            echo "=== ARM64 Build Completed Successfully ==="
 
       - name: Upload Python artifact
         uses: actions/upload-artifact@v4
         with:
           name: python-3.11.14-glibc228-aarch64
           path: python-3.11.14-glibc228-aarch64.tar.gz
+          if-no-files-found: error
