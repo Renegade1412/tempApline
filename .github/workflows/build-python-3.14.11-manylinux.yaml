@@ -1,0 +1,357 @@
+name: Build Python 3.14.11 (manylinux glibc)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-python:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Python Runtime
+        uses: addnab/docker-run-action@v3
+        with:
+          image: quay.io/pypa/manylinux_2_28_x86_64
+          options: -v ${{ github.workspace }}:/work
+
+          run: |
+            set -euxo pipefail
+
+            PYTHON_VERSION="3.14.11"
+            PYTHON_PREFIX="/python-${PYTHON_VERSION}"
+            PYTHON_BIN="${PYTHON_PREFIX}/bin/python3.14"
+            RUNTIME_LIB="${PYTHON_PREFIX}/runtime-lib"
+
+            PIP_VERSION="26.3.1"
+            SETUPTOOLS_VERSION="84.2.1"
+
+            export PATH="${PYTHON_PREFIX}/bin:${PATH}"
+            export LD_LIBRARY_PATH="${PYTHON_PREFIX}/lib:${LD_LIBRARY_PATH:-}"
+
+            echo "=== Install Build Dependencies ==="
+
+            yum install -y \
+              gcc gcc-c++ make \
+              openssl-devel \
+              bzip2-devel xz-devel \
+              readline-devel sqlite-devel \
+              libffi-devel zlib-devel \
+              tk-devel gdbm-devel \
+              expat-devel mpdecimal-devel \
+              ncurses-devel tcl-devel \
+              libuuid-devel \
+              libzstd-devel \
+              binutils findutils curl
+
+            echo "=== Download Python Source ==="
+
+            cd /work
+
+            curl -fL --retry 3 \
+              -o Python-${PYTHON_VERSION}.tar.xz \
+              "https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tar.xz"
+
+            echo "=== Verify Source SHA256 ==="
+
+            echo "700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335  Python-${PYTHON_VERSION}.tar.xz" \
+              | sha256sum -c -
+
+            tar -xJf Python-${PYTHON_VERSION}.tar.xz
+            cd Python-${PYTHON_VERSION}
+
+            echo "=== Configure Python ==="
+
+            ./configure \
+              --prefix="${PYTHON_PREFIX}" \
+              --enable-shared \
+              --with-ensurepip=install \
+              --disable-test-modules
+
+            echo "=== Build Python ==="
+
+            make -j"$(nproc)"
+
+            echo "=== Install Python ==="
+
+            make install
+
+            echo "=== Upgrade pip and setuptools ==="
+
+            "${PYTHON_BIN}" -m pip install \
+              --no-cache-dir \
+              --upgrade \
+              "pip==${PIP_VERSION}" \
+              "setuptools==${SETUPTOOLS_VERSION}"
+
+            echo "=== Create Command Aliases ==="
+
+            ln -sfn python3.14 \
+              "${PYTHON_PREFIX}/bin/python"
+
+            ln -sfn python3.14 \
+              "${PYTHON_PREFIX}/bin/python3"
+
+            ln -sfn pip3.14 \
+              "${PYTHON_PREFIX}/bin/pip"
+
+            ln -sfn pip3.14 \
+              "${PYTHON_PREFIX}/bin/pip3"
+
+            echo "=== Verify Python and pip ==="
+
+            "${PYTHON_BIN}" --version
+            "${PYTHON_BIN}" -m pip --version
+            "${PYTHON_PREFIX}/bin/pip3.14" --version
+            "${PYTHON_PREFIX}/bin/pip" --version
+
+            "${PYTHON_BIN}" - <<'PY'
+            import sys
+            import pip
+            import setuptools
+
+            assert sys.version_info[:3] == (3, 14, 11)
+            assert pip.__version__ == "26.3.1"
+            assert setuptools.__version__ == "84.2.1"
+
+            assert sys.executable == "/python-3.14.11/bin/python3.14"
+
+            print("Python:", sys.version)
+            print("pip:", pip.__version__)
+            print("setuptools:", setuptools.__version__)
+            print("Executable:", sys.executable)
+            PY
+
+            echo "=== Verify pip Shebang ==="
+
+            EXPECTED_SHEBANG="#!${PYTHON_BIN}"
+            ACTUAL_SHEBANG="$(head -n 1 "${PYTHON_PREFIX}/bin/pip3.14")"
+
+            echo "Expected: ${EXPECTED_SHEBANG}"
+            echo "Actual: ${ACTUAL_SHEBANG}"
+
+            test "${ACTUAL_SHEBANG}" = "${EXPECTED_SHEBANG}"
+
+            echo "=== Collect Runtime Libraries ==="
+
+            mkdir -p "${RUNTIME_LIB}"
+
+            # Copy shared libraries from the actual extension
+            # dependencies, preserving SONAME links.
+            copy_lib () {
+              local selected="$1"
+              local real=""
+              local base=""
+              local soname=""
+
+              test -f "${selected}" || test -L "${selected}"
+
+              real="$(readlink -f "${selected}")"
+              test -f "${real}"
+
+              base="$(basename "${real}")"
+
+              cp -L "${real}" "${RUNTIME_LIB}/${base}"
+
+              soname="$(readelf -d "${real}" \
+                | sed -n 's/.*(SONAME).*\\[\(.*\)\\].*/\1/p' \
+                | head -n 1)"
+
+              if [ -n "${soname}" ] && [ "${soname}" != "${base}" ]; then
+                ln -sfn "${base}" "${RUNTIME_LIB}/${soname}"
+              fi
+            }
+
+            echo "=== Collect Extension Dependencies ==="
+
+            find "${PYTHON_PREFIX}/lib/python3.14/lib-dynload" \
+              -maxdepth 1 -name '*.so' -print \
+              | while IFS= read -r ext
+            do
+              echo "Checking: ${ext}"
+
+              ldd "${ext}"
+
+              if ldd "${ext}" | grep -q "not found"; then
+                echo "ERROR: Missing dependency in ${ext}"
+                exit 1
+              fi
+
+              ldd "${ext}" | awk \
+                '$2 == "=>" && $3 ~ /^\// {print $3}' \
+                | while IFS= read -r lib
+              do
+                case "$(basename "${lib}")" in
+                  libffi.so*|libbz2.so*|liblzma.so*|\
+                  libgdbm.so*|libreadline.so*|\
+                  libncurses*.so*|libtinfo.so*|\
+                  libpanel.so*|libexpat.so*|\
+                  libz.so*|libuuid.so*|\
+                  libzstd.so*)
+                    copy_lib "${lib}"
+                    ;;
+                esac
+              done
+            done
+
+            echo "=== Collect Verified SQLite Library ==="
+
+            SQLITE_EXT="$(find \
+              "${PYTHON_PREFIX}/lib/python3.14/lib-dynload" \
+              -maxdepth 1 \
+              -name '_sqlite3*.so' \
+              -print -quit)"
+
+            test -n "${SQLITE_EXT}"
+            test -f "${SQLITE_EXT}"
+
+            echo "SQLite extension: ${SQLITE_EXT}"
+
+            SQLITE_LIB="$(ldd "${SQLITE_EXT}" | awk \
+              '$1 ~ /^libsqlite3\.so/ && $2 == "=>" {print $3; exit}')"
+
+            test -n "${SQLITE_LIB}"
+            test -f "${SQLITE_LIB}"
+
+            SQLITE_REAL="$(readlink -f "${SQLITE_LIB}")"
+
+            test -f "${SQLITE_REAL}"
+
+            echo "SQLite dependency: ${SQLITE_LIB}"
+            echo "SQLite resolved file: ${SQLITE_REAL}"
+
+            echo "=== Verify SQLite Symbols ==="
+
+            if ! nm -D "${SQLITE_REAL}" | grep -Eq \
+              '[[:space:]]sqlite3_deserialize(@@?.*)?$'
+            then
+              echo "ERROR: SQLite library lacks sqlite3_deserialize"
+              exit 1
+            fi
+
+            echo "=== Verify Build SQLite ==="
+
+            "${PYTHON_BIN}" - <<'PY'
+            import sqlite3
+
+            print("SQLite:", sqlite3.sqlite_version)
+
+            conn = sqlite3.connect(":memory:")
+            assert conn.execute("SELECT 1").fetchone() == (1,)
+            conn.close()
+
+            print("SQLite build verification OK")
+            PY
+
+            echo "=== Package SQLite Library ==="
+
+            cp -L "${SQLITE_REAL}" \
+              "${RUNTIME_LIB}/libsqlite3.so.0"
+
+            ln -sfn libsqlite3.so.0 \
+              "${RUNTIME_LIB}/libsqlite3.so"
+
+            echo "=== Verify Packaged SQLite ==="
+
+            ls -lah "${RUNTIME_LIB}"/libsqlite3.so*
+
+            "${PYTHON_BIN}" - "${RUNTIME_LIB}/libsqlite3.so" <<'PY'
+            import ctypes
+            import sys
+
+            lib = ctypes.CDLL(sys.argv[1])
+            getattr(lib, "sqlite3_deserialize")
+
+            print("SQLite symbol verification OK")
+            PY
+
+            echo "=== Verify Standard Libraries ==="
+
+            "${PYTHON_BIN}" - <<'PY'
+            import ssl
+            import sqlite3
+            import ctypes
+            import bz2
+            import lzma
+            import zlib
+            import pyexpat
+            import multiprocessing
+            import asyncio
+            import hashlib
+            import uuid
+            import readline
+            import compression.zstd
+
+            print("OpenSSL:", ssl.OPENSSL_VERSION)
+            print("SQLite:", sqlite3.sqlite_version)
+            print("Expat:", pyexpat.EXPAT_VERSION)
+
+            data = b"Python 3.14.11 runtime test"
+            compressed = compression.zstd.compress(data)
+            assert compression.zstd.decompress(compressed) == data
+
+            print("Zstandard verification OK")
+            print("All standard library imports OK")
+            PY
+
+            echo "=== Check Python Shared Libraries ==="
+
+            ldd "${PYTHON_BIN}"
+
+            if ldd "${PYTHON_BIN}" | grep -q "not found"; then
+              echo "ERROR: Missing Python shared libraries"
+              exit 1
+            fi
+
+            echo "=== Check Python Shared Library ==="
+
+            ldd "${PYTHON_PREFIX}/lib/libpython3.14.so.1.0"
+
+            if ldd "${PYTHON_PREFIX}/lib/libpython3.14.so.1.0" \
+              | grep -q "not found"; then
+              echo "ERROR: Missing libpython dependencies"
+              exit 1
+            fi
+
+            echo "=== Check manylinux Tags ==="
+
+            "${PYTHON_BIN}" -m pip debug --verbose \
+              > /work/pip-debug.log
+
+            grep -A 20 "Compatible tags" /work/pip-debug.log
+
+            echo "=== Verify Installed Packages ==="
+
+            "${PYTHON_BIN}" -m pip check
+            "${PYTHON_BIN}" -m pip list
+
+            echo "=== Package Runtime ==="
+
+            tar -czf \
+              /work/python-3.14.11-manylinux.tar.gz \
+              -C / \
+              python-3.14.11
+
+            echo "=== Verify Archive ==="
+
+            test -s /work/python-3.14.11-manylinux.tar.gz
+
+            tar -tzf /work/python-3.14.11-manylinux.tar.gz \
+              | grep -F 'python-3.14.11/bin/pip3.14'
+
+            tar -tzf /work/python-3.14.11-manylinux.tar.gz \
+              | grep -F 'python-3.14.11/runtime-lib/libsqlite3.so.0'
+
+            tar -tzf /work/python-3.14.11-manylinux.tar.gz \
+              | grep -F 'python-3.14.11/bin/python3.14'
+
+            echo "=== Build Completed Successfully ==="
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-3.14.11-manylinux
+          path: python-3.14.11-manylinux.tar.gz
+          if-no-files-found: error
