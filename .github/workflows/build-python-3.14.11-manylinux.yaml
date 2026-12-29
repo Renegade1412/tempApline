@@ -18,7 +18,7 @@ jobs:
           options: -v ${{ github.workspace }}:/work
 
           run: |
-            set -euxo pipefail
+            set -eu
 
             PYTHON_VERSION="3.14.11"
             PYTHON_PREFIX="/python-${PYTHON_VERSION}"
@@ -148,10 +148,7 @@ jobs:
             mkdir -p "${RUNTIME_LIB}"
 
             copy_lib () {
-              local selected="$1"
-              local real=""
-              local base=""
-              local soname=""
+              selected="$1"
 
               test -f "${selected}" || test -L "${selected}"
 
@@ -164,7 +161,6 @@ jobs:
 
               cp -L "${real}" "${RUNTIME_LIB}/${base}"
 
-              # Extract SONAME using awk, avoiding sed escaping.
               soname="$(readelf -d "${real}" | awk '
                 /\(SONAME\)/ {
                   gsub(/\[|\]/, "", $NF)
@@ -203,7 +199,9 @@ jobs:
                 exit 1
               fi
 
-              while IFS= read -r lib
+              printf '%s\n' "${LDD_OUTPUT}" \
+                | awk '$2 == "=>" && $3 ~ /^\// {print $3}' \
+                | while IFS= read -r lib
               do
                 [ -n "${lib}" ] || continue
 
@@ -217,10 +215,7 @@ jobs:
                     copy_lib "${lib}"
                     ;;
                 esac
-              done < <(
-                printf '%s\n' "${LDD_OUTPUT}" \
-                  | awk '$2 == "=>" && $3 ~ /^\// {print $3}'
-              )
+              done
             done
 
             echo "=== Verify Collected Libraries ==="
@@ -246,8 +241,6 @@ jobs:
 
             test -n "${SQLITE_EXT}"
             test -f "${SQLITE_EXT}"
-
-            echo "SQLite extension: ${SQLITE_EXT}"
 
             SQLITE_LIB="$(ldd "${SQLITE_EXT}" | awk \
               '$1 ~ /^libsqlite3\.so/ && $2 == "=>" {print $3; exit}')"
