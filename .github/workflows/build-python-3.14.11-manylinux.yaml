@@ -1,4 +1,4 @@
-name: Build Python 3.14.11 (manylinux glibc)
+name: Build Python 3.14.11 (manylinux x86_64)
 
 on:
   workflow_dispatch:
@@ -15,10 +15,10 @@ jobs:
         uses: addnab/docker-run-action@v3
         with:
           image: quay.io/pypa/manylinux_2_28_x86_64
+          shell: bash
           options: -v ${{ github.workspace }}:/work
-
           run: |
-            set -eu
+            set -euo pipefail
 
             PYTHON_VERSION="3.14.11"
             PYTHON_PREFIX="/python-${PYTHON_VERSION}"
@@ -27,6 +27,9 @@ jobs:
 
             PIP_VERSION="26.3.1"
             SETUPTOOLS_VERSION="84.2.1"
+
+            ZSTD_VERSION="1.5.7"
+            ZSTD_PREFIX="/opt/zstd"
 
             export PATH="${PYTHON_PREFIX}/bin:${PATH}"
             export LD_LIBRARY_PATH="${PYTHON_PREFIX}/lib:${LD_LIBRARY_PATH:-}"
@@ -43,27 +46,53 @@ jobs:
               expat-devel mpdecimal-devel \
               ncurses-devel tcl-devel \
               libuuid-devel \
-              libzstd-devel \
               pkgconf-pkg-config \
               binutils findutils curl
 
-            echo "=== Verify Zstandard Build Dependencies ==="
+            echo "=== Download Zstandard Source ==="
 
-            rpm -q libzstd-devel
+            cd /work
+
+            curl -fL --retry 3 \
+              -o "zstd-${ZSTD_VERSION}.tar.gz" \
+              "https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-${ZSTD_VERSION}.tar.gz"
+
+            echo "=== Verify Zstandard Source ==="
+
+            echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-${ZSTD_VERSION}.tar.gz" \
+              | sha256sum -c -
+
+            tar -xzf "zstd-${ZSTD_VERSION}.tar.gz"
+
+            echo "=== Build Zstandard ==="
+
+            cd "/work/zstd-${ZSTD_VERSION}/lib"
+
+            make -j"$(nproc)" \
+              PREFIX="${ZSTD_PREFIX}" \
+              LIBDIR="${ZSTD_PREFIX}/lib"
+
+            make install \
+              PREFIX="${ZSTD_PREFIX}" \
+              LIBDIR="${ZSTD_PREFIX}/lib"
+
+            echo "=== Configure Zstandard Environment ==="
+
+            export PKG_CONFIG_PATH="${ZSTD_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+            export LIBZSTD_CFLAGS="-I${ZSTD_PREFIX}/include"
+            export LIBZSTD_LIBS="-L${ZSTD_PREFIX}/lib -lzstd"
+            export LD_LIBRARY_PATH="${ZSTD_PREFIX}/lib:${LD_LIBRARY_PATH}"
+
+            echo "=== Verify Zstandard ==="
 
             pkg-config --modversion libzstd
             pkg-config --cflags libzstd
             pkg-config --libs libzstd
 
-            test -f /usr/include/zstd.h
+            test -f "${ZSTD_PREFIX}/include/zstd.h"
+            test -f "${ZSTD_PREFIX}/lib/libzstd.so"
 
-            echo "=== Configure Zstandard Flags ==="
-
-            export LIBZSTD_CFLAGS="$(pkg-config --cflags libzstd)"
-            export LIBZSTD_LIBS="$(pkg-config --libs libzstd)"
-
-            echo "LIBZSTD_CFLAGS=${LIBZSTD_CFLAGS}"
-            echo "LIBZSTD_LIBS=${LIBZSTD_LIBS}"
+            test "$(pkg-config --modversion libzstd)" = "${ZSTD_VERSION}"
 
             echo "=== Download Python Source ==="
 
@@ -73,12 +102,13 @@ jobs:
               -o "Python-${PYTHON_VERSION}.tar.xz" \
               "https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tar.xz"
 
-            echo "=== Verify Source SHA256 ==="
+            echo "=== Verify Python Source SHA256 ==="
 
             echo "700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335  Python-${PYTHON_VERSION}.tar.xz" \
               | sha256sum -c -
 
             tar -xJf "Python-${PYTHON_VERSION}.tar.xz"
+
             cd "Python-${PYTHON_VERSION}"
 
             echo "=== Configure Python ==="
@@ -114,12 +144,15 @@ jobs:
               "${PYTHON_PREFIX}/lib/python3.14/lib-dynload" \
               -maxdepth 1 -name '_zstd*.so' -print -quit)"
 
-            if [ -z "${ZSTD_EXT}" ]; then
-              echo "ERROR: Python _zstd extension was not installed"
+            test -n "${ZSTD_EXT}"
+            test -f "${ZSTD_EXT}"
+
+            ldd "${ZSTD_EXT}"
+
+            if ldd "${ZSTD_EXT}" | grep -F "not found"; then
+              echo "ERROR: Missing _zstd dependency"
               exit 1
             fi
-
-            echo "Zstandard extension: ${ZSTD_EXT}"
 
             echo "=== Leave CPython Source Directory ==="
 
@@ -147,12 +180,7 @@ jobs:
             ln -sfn pip3.14 \
               "${PYTHON_PREFIX}/bin/pip3"
 
-            echo "=== Verify Python and pip ==="
-
-            "${PYTHON_BIN}" --version
-            "${PYTHON_BIN}" -m pip --version
-            "${PYTHON_PREFIX}/bin/pip3.14" --version
-            "${PYTHON_PREFIX}/bin/pip" --version
+            echo "=== Verify Python Packaging ==="
 
             "${PYTHON_BIN}" - <<'PY'
             import os
@@ -172,7 +200,6 @@ jobs:
             print("pip:", pip.__version__)
             print("setuptools:", setuptools.__version__)
             print("distutils:", distutils.__file__)
-            print("Executable:", sys.executable)
             print("Python packaging verification OK")
             PY
 
@@ -181,17 +208,20 @@ jobs:
             EXPECTED_SHEBANG="#!${PYTHON_BIN}"
             ACTUAL_SHEBANG="$(head -n 1 "${PYTHON_PREFIX}/bin/pip3.14")"
 
-            echo "Expected: ${EXPECTED_SHEBANG}"
-            echo "Actual: ${ACTUAL_SHEBANG}"
-
             test "${ACTUAL_SHEBANG}" = "${EXPECTED_SHEBANG}"
+
+            "${PYTHON_PREFIX}/bin/pip" --version
+            "${PYTHON_PREFIX}/bin/pip3" --version
 
             echo "=== Collect Runtime Libraries ==="
 
             mkdir -p "${RUNTIME_LIB}"
 
             copy_lib () {
-              selected="$1"
+              local selected="$1"
+              local real
+              local base
+              local soname
 
               test -f "${selected}" || test -L "${selected}"
 
@@ -224,11 +254,16 @@ jobs:
               fi
             }
 
+            echo "=== Collect Modern Zstandard Runtime ==="
+
+            copy_lib "${ZSTD_PREFIX}/lib/libzstd.so"
+
+            ln -sfn libzstd.so.1 \
+              "${RUNTIME_LIB}/libzstd.so"
+
             echo "=== Collect Extension Dependencies ==="
 
-            find "${PYTHON_PREFIX}/lib/python3.14/lib-dynload" \
-              -maxdepth 1 -name '*.so' -print \
-              | while IFS= read -r ext
+            while IFS= read -r ext
             do
               echo "Checking: ${ext}"
 
@@ -242,9 +277,7 @@ jobs:
                 exit 1
               fi
 
-              printf '%s\n' "${LDD_OUTPUT}" \
-                | awk '$2 == "=>" && $3 ~ /^\// {print $3}' \
-                | while IFS= read -r lib
+              while IFS= read -r lib
               do
                 [ -n "${lib}" ] || continue
 
@@ -253,26 +286,36 @@ jobs:
                   libgdbm.so*|libreadline.so*|\
                   libncurses*.so*|libtinfo.so*|\
                   libpanel.so*|libexpat.so*|\
-                  libz.so*|libuuid.so*|\
-                  libzstd.so*)
+                  libz.so*|libuuid.so*)
                     copy_lib "${lib}"
                     ;;
+                  libzstd.so*)
+                    # Already packaged from /opt/zstd.
+                    ;;
                 esac
-              done
-            done
+              done < <(
+                printf '%s\n' "${LDD_OUTPUT}" \
+                  | awk '$2 == "=>" && $3 ~ /^\// {print $3}'
+              )
+
+            done < <(
+              find "${PYTHON_PREFIX}/lib/python3.14/lib-dynload" \
+                -maxdepth 1 -name '*.so' -print
+            )
 
             echo "=== Verify Collected Libraries ==="
 
             ls -lah "${RUNTIME_LIB}"
 
-            find "${RUNTIME_LIB}" -maxdepth 1 -type l -print \
-              | while IFS= read -r link
+            while IFS= read -r link
             do
               if [ ! -f "${link}" ]; then
                 echo "ERROR: Broken library symlink: ${link}"
                 exit 1
               fi
-            done
+            done < <(
+              find "${RUNTIME_LIB}" -maxdepth 1 -type l -print
+            )
 
             echo "=== Collect Verified SQLite Library ==="
 
@@ -363,6 +406,7 @@ jobs:
             print("OpenSSL:", ssl.OPENSSL_VERSION)
             print("SQLite:", sqlite3.sqlite_version)
             print("Expat:", pyexpat.EXPAT_VERSION)
+            print("Zstandard:", compression.zstd.zstd_version_info)
 
             data = b"Python 3.14.11 runtime test"
             compressed = compression.zstd.compress(data)
@@ -370,6 +414,22 @@ jobs:
 
             print("Zstandard verification OK")
             print("All standard library imports OK")
+            PY
+
+            echo "=== Verify Packaged Zstandard Library ==="
+
+            "${PYTHON_BIN}" - "${RUNTIME_LIB}/libzstd.so.1" <<'PY'
+            import ctypes
+            import sys
+
+            lib = ctypes.CDLL(sys.argv[1])
+            lib.ZSTD_versionNumber.restype = ctypes.c_uint
+
+            version = lib.ZSTD_versionNumber()
+            print("Packaged Zstandard version number:", version)
+
+            assert version == 10507
+            print("Packaged Zstandard verification OK")
             PY
 
             echo "=== Check Python Shared Libraries ==="
@@ -420,10 +480,13 @@ jobs:
             grep -F 'python-3.14.11/bin/pip3.14' \
               /work/archive-list.txt
 
+            grep -F 'python-3.14.11/bin/python3.14' \
+              /work/archive-list.txt
+
             grep -F 'python-3.14.11/runtime-lib/libsqlite3.so.0' \
               /work/archive-list.txt
 
-            grep -F 'python-3.14.11/bin/python3.14' \
+            grep -F 'python-3.14.11/runtime-lib/libzstd.so.1' \
               /work/archive-list.txt
 
             echo "=== Build Completed Successfully ==="
