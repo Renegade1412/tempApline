@@ -44,7 +44,26 @@ jobs:
               ncurses-devel tcl-devel \
               libuuid-devel \
               libzstd-devel \
+              pkgconf-pkg-config \
               binutils findutils curl
+
+            echo "=== Verify Zstandard Build Dependencies ==="
+
+            rpm -q libzstd-devel
+
+            pkg-config --modversion libzstd
+            pkg-config --cflags libzstd
+            pkg-config --libs libzstd
+
+            test -f /usr/include/zstd.h
+
+            echo "=== Configure Zstandard Flags ==="
+
+            export LIBZSTD_CFLAGS="$(pkg-config --cflags libzstd)"
+            export LIBZSTD_LIBS="$(pkg-config --libs libzstd)"
+
+            echo "LIBZSTD_CFLAGS=${LIBZSTD_CFLAGS}"
+            echo "LIBZSTD_LIBS=${LIBZSTD_LIBS}"
 
             echo "=== Download Python Source ==="
 
@@ -70,6 +89,17 @@ jobs:
               --with-ensurepip=install \
               --disable-test-modules
 
+            echo "=== Verify Zstandard Configure Result ==="
+
+            grep -E 'py_cv_module__zstd|checking for stdlib extension module _zstd' \
+              config.log || true
+
+            if ! grep -q '^MODULE__ZSTD_STATE=yes' Makefile; then
+              echo "ERROR: CPython _zstd module was not enabled"
+              grep -i zstd config.log || true
+              exit 1
+            fi
+
             echo "=== Build Python ==="
 
             make -j"$(nproc)"
@@ -77,6 +107,19 @@ jobs:
             echo "=== Install Python ==="
 
             make install
+
+            echo "=== Verify Installed Zstandard Extension ==="
+
+            ZSTD_EXT="$(find \
+              "${PYTHON_PREFIX}/lib/python3.14/lib-dynload" \
+              -maxdepth 1 -name '_zstd*.so' -print -quit)"
+
+            if [ -z "${ZSTD_EXT}" ]; then
+              echo "ERROR: Python _zstd extension was not installed"
+              exit 1
+            fi
+
+            echo "Zstandard extension: ${ZSTD_EXT}"
 
             echo "=== Leave CPython Source Directory ==="
 
