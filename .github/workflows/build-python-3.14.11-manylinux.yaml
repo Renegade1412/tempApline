@@ -1,4 +1,3 @@
-
 name: Build Python 3.14.11 (manylinux glibc)
 
 on:
@@ -81,8 +80,6 @@ jobs:
 
             echo "=== Leave CPython Source Directory ==="
 
-            # Important: setuptools _distutils_hack can fail
-            # when Python runs inside the CPython source tree.
             cd /work
 
             echo "=== Upgrade pip and setuptools ==="
@@ -128,7 +125,6 @@ jobs:
             assert sys.executable == "/python-3.14.11/bin/python3.14"
             assert "setuptools" in distutils.__file__
 
-            print("Working directory:", os.getcwd())
             print("Python:", sys.version)
             print("pip:", pip.__version__)
             print("setuptools:", setuptools.__version__)
@@ -164,14 +160,28 @@ jobs:
 
               base="$(basename "${real}")"
 
+              echo "Copying library: ${real}"
+
               cp -L "${real}" "${RUNTIME_LIB}/${base}"
 
-              soname="$(readelf -d "${real}" \
-                | sed -n 's/.*(SONAME).*\\[\(.*\)\\].*/\1/p' \
-                | head -n 1)"
+              # Extract SONAME using awk, avoiding sed escaping.
+              soname="$(readelf -d "${real}" | awk '
+                /\(SONAME\)/ {
+                  gsub(/\[|\]/, "", $NF)
+                  print $NF
+                  exit
+                }
+              ')"
+
+              echo "Library: ${base}"
+              echo "SONAME: ${soname}"
 
               if [ -n "${soname}" ] && [ "${soname}" != "${base}" ]; then
                 ln -sfn "${base}" "${RUNTIME_LIB}/${soname}"
+              fi
+
+              if [ -n "${soname}" ]; then
+                test -f "${RUNTIME_LIB}/${soname}"
               fi
             }
 
@@ -183,17 +193,20 @@ jobs:
             do
               echo "Checking: ${ext}"
 
-              ldd "${ext}"
+              LDD_OUTPUT="$(ldd "${ext}")"
 
-              if ldd "${ext}" | grep "not found"; then
+              printf '%s\n' "${LDD_OUTPUT}"
+
+              if printf '%s\n' "${LDD_OUTPUT}" \
+                | grep -F "not found"; then
                 echo "ERROR: Missing dependency in ${ext}"
                 exit 1
               fi
 
-              ldd "${ext}" | awk \
-                '$2 == "=>" && $3 ~ /^\// {print $3}' \
-                | while IFS= read -r lib
+              while IFS= read -r lib
               do
+                [ -n "${lib}" ] || continue
+
                 case "$(basename "${lib}")" in
                   libffi.so*|libbz2.so*|liblzma.so*|\
                   libgdbm.so*|libreadline.so*|\
@@ -204,7 +217,23 @@ jobs:
                     copy_lib "${lib}"
                     ;;
                 esac
-              done
+              done < <(
+                printf '%s\n' "${LDD_OUTPUT}" \
+                  | awk '$2 == "=>" && $3 ~ /^\// {print $3}'
+              )
+            done
+
+            echo "=== Verify Collected Libraries ==="
+
+            ls -lah "${RUNTIME_LIB}"
+
+            find "${RUNTIME_LIB}" -maxdepth 1 -type l -print \
+              | while IFS= read -r link
+            do
+              if [ ! -f "${link}" ]; then
+                echo "ERROR: Broken library symlink: ${link}"
+                exit 1
+              fi
             done
 
             echo "=== Collect Verified SQLite Library ==="
@@ -227,6 +256,7 @@ jobs:
             test -f "${SQLITE_LIB}"
 
             SQLITE_REAL="$(readlink -f "${SQLITE_LIB}")"
+
             test -f "${SQLITE_REAL}"
 
             echo "SQLite dependency: ${SQLITE_LIB}"
@@ -310,7 +340,7 @@ jobs:
 
             ldd "${PYTHON_BIN}"
 
-            if ldd "${PYTHON_BIN}" | grep "not found"; then
+            if ldd "${PYTHON_BIN}" | grep -F "not found"; then
               echo "ERROR: Missing Python shared libraries"
               exit 1
             fi
@@ -320,7 +350,7 @@ jobs:
             ldd "${PYTHON_PREFIX}/lib/libpython3.14.so.1.0"
 
             if ldd "${PYTHON_PREFIX}/lib/libpython3.14.so.1.0" \
-              | grep "not found"; then
+              | grep -F "not found"; then
               echo "ERROR: Missing libpython dependencies"
               exit 1
             fi
@@ -349,13 +379,16 @@ jobs:
             test -s /work/python-3.14.11-manylinux.tar.gz
 
             tar -tzf /work/python-3.14.11-manylinux.tar.gz \
-              | grep -F 'python-3.14.11/bin/pip3.14'
+              > /work/archive-list.txt
 
-            tar -tzf /work/python-3.14.11-manylinux.tar.gz \
-              | grep -F 'python-3.14.11/runtime-lib/libsqlite3.so.0'
+            grep -F 'python-3.14.11/bin/pip3.14' \
+              /work/archive-list.txt
 
-            tar -tzf /work/python-3.14.11-manylinux.tar.gz \
-              | grep -F 'python-3.14.11/bin/python3.14'
+            grep -F 'python-3.14.11/runtime-lib/libsqlite3.so.0' \
+              /work/archive-list.txt
+
+            grep -F 'python-3.14.11/bin/python3.14' \
+              /work/archive-list.txt
 
             echo "=== Build Completed Successfully ==="
 
