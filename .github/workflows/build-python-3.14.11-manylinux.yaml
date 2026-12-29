@@ -1,3 +1,4 @@
+
 name: Build Python 3.14.11 (manylinux glibc)
 
 on:
@@ -51,7 +52,7 @@ jobs:
             cd /work
 
             curl -fL --retry 3 \
-              -o Python-${PYTHON_VERSION}.tar.xz \
+              -o "Python-${PYTHON_VERSION}.tar.xz" \
               "https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tar.xz"
 
             echo "=== Verify Source SHA256 ==="
@@ -59,8 +60,8 @@ jobs:
             echo "700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335  Python-${PYTHON_VERSION}.tar.xz" \
               | sha256sum -c -
 
-            tar -xJf Python-${PYTHON_VERSION}.tar.xz
-            cd Python-${PYTHON_VERSION}
+            tar -xJf "Python-${PYTHON_VERSION}.tar.xz"
+            cd "Python-${PYTHON_VERSION}"
 
             echo "=== Configure Python ==="
 
@@ -77,6 +78,12 @@ jobs:
             echo "=== Install Python ==="
 
             make install
+
+            echo "=== Leave CPython Source Directory ==="
+
+            # Important: setuptools _distutils_hack can fail
+            # when Python runs inside the CPython source tree.
+            cd /work
 
             echo "=== Upgrade pip and setuptools ==="
 
@@ -108,20 +115,26 @@ jobs:
             "${PYTHON_PREFIX}/bin/pip" --version
 
             "${PYTHON_BIN}" - <<'PY'
+            import os
             import sys
             import pip
             import setuptools
+            import distutils
 
+            assert os.getcwd() == "/work"
             assert sys.version_info[:3] == (3, 14, 11)
             assert pip.__version__ == "26.3.1"
             assert setuptools.__version__ == "84.2.1"
-
             assert sys.executable == "/python-3.14.11/bin/python3.14"
+            assert "setuptools" in distutils.__file__
 
+            print("Working directory:", os.getcwd())
             print("Python:", sys.version)
             print("pip:", pip.__version__)
             print("setuptools:", setuptools.__version__)
+            print("distutils:", distutils.__file__)
             print("Executable:", sys.executable)
+            print("Python packaging verification OK")
             PY
 
             echo "=== Verify pip Shebang ==="
@@ -138,8 +151,6 @@ jobs:
 
             mkdir -p "${RUNTIME_LIB}"
 
-            # Copy shared libraries from the actual extension
-            # dependencies, preserving SONAME links.
             copy_lib () {
               local selected="$1"
               local real=""
@@ -174,7 +185,7 @@ jobs:
 
               ldd "${ext}"
 
-              if ldd "${ext}" | grep -q "not found"; then
+              if ldd "${ext}" | grep "not found"; then
                 echo "ERROR: Missing dependency in ${ext}"
                 exit 1
               fi
@@ -216,7 +227,6 @@ jobs:
             test -f "${SQLITE_LIB}"
 
             SQLITE_REAL="$(readlink -f "${SQLITE_LIB}")"
-
             test -f "${SQLITE_REAL}"
 
             echo "SQLite dependency: ${SQLITE_LIB}"
@@ -224,7 +234,7 @@ jobs:
 
             echo "=== Verify SQLite Symbols ==="
 
-            if ! nm -D "${SQLITE_REAL}" | grep -Eq \
+            if ! nm -D "${SQLITE_REAL}" | grep -E \
               '[[:space:]]sqlite3_deserialize(@@?.*)?$'
             then
               echo "ERROR: SQLite library lacks sqlite3_deserialize"
@@ -300,7 +310,7 @@ jobs:
 
             ldd "${PYTHON_BIN}"
 
-            if ldd "${PYTHON_BIN}" | grep -q "not found"; then
+            if ldd "${PYTHON_BIN}" | grep "not found"; then
               echo "ERROR: Missing Python shared libraries"
               exit 1
             fi
@@ -310,7 +320,7 @@ jobs:
             ldd "${PYTHON_PREFIX}/lib/libpython3.14.so.1.0"
 
             if ldd "${PYTHON_PREFIX}/lib/libpython3.14.so.1.0" \
-              | grep -q "not found"; then
+              | grep "not found"; then
               echo "ERROR: Missing libpython dependencies"
               exit 1
             fi
